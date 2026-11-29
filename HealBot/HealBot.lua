@@ -2999,7 +2999,7 @@ function HealBot_removePrivateTanks(hbGUID)
 end
 
 function HealBot_OnEvent_UnitHealth(self,unit,health,healthMax)
-    hGUID=HealBot_UnitGUID(unit)
+    local hGUID=HealBot_UnitGUID(unit)
     if not hGUID then return end
     if hGUID and HealBot_VehicleUnit[unit] and not HealBot_UnitID[hGUID] then
         HealBot_UnitID[hGUID]=unit

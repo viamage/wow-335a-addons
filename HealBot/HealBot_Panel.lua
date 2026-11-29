@@ -345,6 +345,7 @@ function HealBot_Action_PositionButton(button,OsetX,OsetY,bWidth,bHeight,xHeader
         hheight = ceil(bHeight*Healbot_Config_Skins.headhight[Healbot_Config_Skins.Current_Skin])
         hrspace = ceil(brspace*1.4)+3
         hdr=_G["HealBot_Action_Header"..HealBot_headerno];
+        if not hdr then return OsetY end
         if not HealBot_ResetHeaderSkinDone[HealBot_headerno] then
             HealBot_Action_ResetSkin("header",hdr)
             HealBot_ResetHeaderSkinDone[HealBot_headerno]=true

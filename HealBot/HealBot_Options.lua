@@ -8233,7 +8233,7 @@ end
 function HealBot_UpdateUsedMedia(event, mediatype, key)
     if mediatype == "statusbar" then
         if Healbot_Config_Skins.headtexture and key == Healbot_Config_Skins.headtexture[Healbot_Config_Skins.Current_Skin] then 
-            for x=1,15 do
+            for x=1,25 do
                 h=_G["HealBot_Action_Header"..x];
                 bar = HealBot_Action_HealthBar(h);
                 bar:SetStatusBarTexture(LSM:Fetch('statusbar',Healbot_Config_Skins.headtexture[Healbot_Config_Skins.Current_Skin]));
@@ -8258,7 +8258,7 @@ function HealBot_UpdateUsedMedia(event, mediatype, key)
         end
     elseif mediatype == "font" then
         if Healbot_Config_Skins.headtextfont and key == Healbot_Config_Skins.headtextfont[Healbot_Config_Skins.Current_Skin] then
-            for x=1,15 do
+            for x=1,25 do
                 h=_G["HealBot_Action_Header"..x];
                 bar = HealBot_Action_HealthBar(h);
                 bar.txt = _G[bar:GetName().."_text"];

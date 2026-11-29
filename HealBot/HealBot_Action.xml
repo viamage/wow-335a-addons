@@ -627,6 +627,16 @@
       <Button name="HealBot_Action_Header13" inherits="HealingButtonTemplate3" text="Unit not set"/>
       <Button name="HealBot_Action_Header14" inherits="HealingButtonTemplate3" text="Unit not set"/>
       <Button name="HealBot_Action_Header15" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header16" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header17" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header18" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header19" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header20" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header21" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header22" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header23" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header24" inherits="HealingButtonTemplate3" text="Unit not set"/>
+      <Button name="HealBot_Action_Header25" inherits="HealingButtonTemplate3" text="Unit not set"/>
 
 <!-- Options Button -->
       <Button name="HealBot_Action_OptionsButton" inherits="HealingButtonTemplate3" text="HEALBOT_ACTION_OPTIONS">

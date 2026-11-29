@@ -498,6 +498,7 @@ do
 
 	function core:CollectUnitInfo(unitID)
 		local GUID = UnitGUID(unitID)
+		if not GUID then return end -- unit vanished before the callback ran
 		local unitName = UnitName(unitID)
 		if P.saveNameToGUID == true and UnitIsPlayer(unitID) or UnitClassification(unitID) == "worldboss" then
 			nametoGUIDs[unitName] = GUID
