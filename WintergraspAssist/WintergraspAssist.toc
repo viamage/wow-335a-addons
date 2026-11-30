@@ -1,0 +1,7 @@
+## Interface: 30300
+## Title: Wintergrasp Assist
+## Notes: Wintergrasp timer and owner, battle panel, GUNNER button, workshop and tower alerts
+## Author: Ciemnosc
+## Version: 0.1
+## SavedVariables: WintergraspAssistDB
+Core.lua
