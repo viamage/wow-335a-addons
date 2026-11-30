@@ -320,15 +320,18 @@ end
 ------------------------------------------------------------------------
 -- GUNNER button
 
-local function FreeSeats()
-	if not UnitInVehicle("player") then return nil end
+-- True when I am alone in a multi-seat vehicle. Anyone already aboard can
+-- take the gunner seat, so there is nothing to yell for then.
+local function NeedGunner()
+	if not UnitInVehicle("player") then return false end
 	local count = UnitVehicleSeatCount("player") or 0
-	local free = 0
+	if count < 2 then return false end
+	local occupied = 0
 	for i = 1, count do
 		local _, occupant = UnitVehicleSeatInfo("player", i)
-		if not occupant or occupant == "" then free = free + 1 end
+		if occupant and occupant ~= "" then occupied = occupied + 1 end
 	end
-	return free, count
+	return occupied <= 1
 end
 
 local function UpdateGunner()
@@ -338,9 +341,8 @@ local function UpdateGunner()
 		gunner:Show()
 		return
 	end
-	local free = inWG and FreeSeats()
-	if free and free > 0 then
-		gunner:SetText("GUNNER (" .. free .. " free)")
+	if inWG and NeedGunner() then
+		gunner:SetText("GUNNER")
 		gunner:Show()
 	else
 		gunner:Hide()
