@@ -18,12 +18,15 @@ local RANKS = {
 
 local SOUTH_TOWERS = { "Shadowsight", "Winter's Edge", "Flamewatch" }
 
--- Map icon numbers and world-state texts below were recorded on Warmane
--- (battle of 2026-11-30, Alliance defending).
+-- Map icon numbers, seat types and world-state texts below were recorded on
+-- Warmane (two battles on 2026-11-30, Alliance defending both).
 local WORKSHOP_OWNER = { [71] = "Alliance", [68] = "Horde" }
 local WORKSHOP_CONTESTED = 65
 local TOWER_INTACT = { [10] = true, [11] = true }
-local TOWER_DAMAGED, TOWER_DESTROYED = 52, 53
+local TOWER_DAMAGED = { [52] = true, [50] = true }     -- Horde-held, Alliance-held
+local TOWER_DESTROYED = { [53] = true, [51] = true }
+-- Walls go 98 > 99 > 100 (seen). 89 and the gate (80) are assumed to step the same way.
+local WALL_DESTROYED = { [100] = true, [91] = true, [82] = true }
 local GOOD = { r = 0.2, g = 1, b = 0.2 }
 local BAD = { r = 1, g = 0.2, b = 0.2 }
 local INFO = { r = 1, g = 0.8, b = 0 }
@@ -58,6 +61,7 @@ local seenHostile, seenFriendly = {}, {}
 local lastGunnerYell = 0
 local lastWorldState, lastWorldStateTime = nil, 0
 local lastWaitLogged
+local pendingAlerts = {}
 local lastWarning, lastWarningAuthor, lastWarningTime
 
 local panel, gunner
@@ -172,19 +176,33 @@ local function ResetBattleState()
 	haveBaseline = false
 	wipe(workshopOwner)
 	wipe(towerSteps)
+	wipe(pendingAlerts)
 	lastWorldState = nil
 end
 
 local function TowerState(key, tex)
 	if TOWER_INTACT[tex] then return 0 end
-	if tex == TOWER_DAMAGED then return 1 end
-	if tex == TOWER_DESTROYED then return 2 end
+	if TOWER_DAMAGED[tex] then return 1 end
+	if TOWER_DESTROYED[tex] then return 2 end
 	local steps = towerSteps[key] or 0     -- unknown icon: intact > damaged > destroyed
 	if steps > 2 then steps = 2 end
 	return steps
 end
 
-local function LandmarkChanged(key, name, old, tex)
+-- Landmark alerts wait for the next refresh (under a second): the icons reset
+-- a moment before the battle is reported over, and that reset is not news.
+local function Queue(msg, color)
+	pendingAlerts[#pendingAlerts + 1] = { msg, color }
+end
+
+local function FlushAlerts()
+	for i = 1, #pendingAlerts do
+		Alert(pendingAlerts[i][1], pendingAlerts[i][2])
+	end
+	wipe(pendingAlerts)
+end
+
+local function LandmarkChanged(key, name, old, tex, x)
 	local short = gsub(name, " Vehicle", "")
 	if strfind(name, "Workshop", 1, true) then
 		local newOwner = WORKSHOP_OWNER[tex]
@@ -193,22 +211,22 @@ local function LandmarkChanged(key, name, old, tex)
 			-- a capture always passes through grey; a direct flip is the end-of-battle reset
 			if not WORKSHOP_OWNER[old] then
 				if newOwner == myFaction then
-					Alert(short .. ": OURS", GOOD)
+					Queue(short .. ": OURS", GOOD)
 				else
-					Alert(short .. ": LOST to " .. newOwner, BAD)
+					Queue(short .. ": LOST to " .. newOwner, BAD)
 				end
 			end
 		elseif tex == WORKSHOP_CONTESTED then
 			local prev = WORKSHOP_OWNER[old] or workshopOwner[key]
 			if prev == myFaction then
-				Alert(short .. ": UNDER ATTACK (grey)", BAD)
+				Queue(short .. ": UNDER ATTACK (grey)", BAD)
 			elseif prev then
-				Alert(short .. ": we are capturing (grey)", GOOD)
+				Queue(short .. ": we are capturing (grey)", GOOD)
 			else
-				Alert(short .. ": contested (grey)", INFO)
+				Queue(short .. ": contested (grey)", INFO)
 			end
 		else
-			Alert(short .. ": changed", INFO)
+			Queue(short .. ": changed", INFO)
 		end
 	elseif strfind(name, "Tower", 1, true) then
 		towerSteps[key] = (towerSteps[key] or 0) + 1
@@ -218,8 +236,12 @@ local function LandmarkChanged(key, name, old, tex)
 			local south = MatchesAny(name, SOUTH_TOWERS)
 			local defending = (db.owner == myFaction)
 			local mine = (south and not defending) or (not south and defending)
-			Alert(short .. (state == 2 and ": DESTROYED" or ": damaged"), mine and BAD or GOOD)
+			Queue(short .. (state == 2 and ": DESTROYED" or ": damaged"), mine and BAD or GOOD)
 		end
+	elseif WALL_DESTROYED[tex] and (strfind(name, "Wall", 1, true) or strfind(name, "Gate", 1, true)) then
+		local side = (x < 0.49 and " (west)") or (x > 0.51 and " (east)") or " (center)"
+		local what = strfind(name, "Gate", 1, true) and "Fortress GATE DESTROYED" or ("Fortress wall BREACHED" .. side)
+		Queue(what, (db.owner == myFaction) and BAD or GOOD)
 	end
 end
 
@@ -240,7 +262,7 @@ local function ScanLandmarks()
 			elseif old ~= tex then
 				landmarks[key] = tex
 				Log("lm", key .. "|" .. old .. ">" .. tex .. "|" .. (desc or ""))
-				if not first then LandmarkChanged(key, name, old, tex) end
+				if not first then LandmarkChanged(key, name, old, tex, x or 0.5) end
 			end
 		end
 	end
@@ -320,18 +342,22 @@ end
 ------------------------------------------------------------------------
 -- GUNNER button
 
--- True when I am alone in a multi-seat vehicle. Anyone already aboard can
--- take the gunner seat, so there is nothing to yell for then.
+-- True when the vehicle has an empty gunner seat and I am alone in it.
+-- Seat types as recorded: Siege Engine = Root, None, None, Child (the gunner);
+-- Demolisher = Root, None, None (no gunner). Anyone already aboard can move
+-- to the gunner seat, so there is nothing to yell for then.
 local function NeedGunner()
 	if not UnitInVehicle("player") then return false end
-	local count = UnitVehicleSeatCount("player") or 0
-	if count < 2 then return false end
-	local occupied = 0
-	for i = 1, count do
-		local _, occupant = UnitVehicleSeatInfo("player", i)
-		if occupant and occupant ~= "" then occupied = occupied + 1 end
+	local occupied, freeGunner = 0, false
+	for i = 1, (UnitVehicleSeatCount("player") or 0) do
+		local control, occupant = UnitVehicleSeatInfo("player", i)
+		if occupant and occupant ~= "" then
+			occupied = occupied + 1
+		elseif control == "Child" then
+			freeGunner = true
+		end
 	end
-	return occupied <= 1
+	return freeGunner and occupied <= 1
 end
 
 local function UpdateGunner()
@@ -433,6 +459,7 @@ local function Refresh()
 
 	local lines = {}
 	if battle then
+		FlushAlerts()
 		lines[1] = "|cffffd100Wintergrasp|r  |cff40ff40BATTLE|r" .. (timeLeft and ("  |cffffffff" .. timeLeft .. "|r") or "")
 		lines[2] = "Defender: " .. OwnerText(true)
 
