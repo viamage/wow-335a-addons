@@ -616,7 +616,7 @@ events:SetScript("OnEvent", function(self, event, ...)
 		WintergraspAssistDB = WintergraspAssistDB or {}
 		db = WintergraspAssistDB
 		if db.shown == nil then db.shown = true end
-		if db.record == nil then db.record = true end
+		if db.record == nil then db.record = false end
 		db.log = db.log or {}
 		CreatePanel()
 		self:UnregisterEvent("ADDON_LOADED")
