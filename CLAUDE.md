@@ -15,6 +15,26 @@ Git history consists of two kinds of commits: adding whole addons, and small loc
 - The WoW API available is the 3.3.5a one. Do not use APIs introduced in Cataclysm or later (e.g. `C_*` namespaces, `C_Timer`), and do not assume later-era globals exist.
 - Per-user settings (SavedVariables) live outside the repo in `../../WTF/Account/...`; they are not versioned and should not be edited as part of addon changes.
 
+## Debugging
+
+### Lua errors: read Swatter's log, don't ask for traces
+
+`!Swatter` persists every Lua error with message, count, timestamp and full stack to `../../WTF/Account/<ACCOUNT>/SavedVariables/!Swatter.lua` (`SwatterData.errors`, capped at 100 entries; the active account is `OPHIEL`). The file is rewritten on logout or `/reload`, so errors from the current session appear only after one of those. Parse it as text (regex on `["message"]`, `["count"]`, `["timestamp"]`, `["stack"]`) rather than executing it. "Forbidden function ... tainted execution path" entries name whichever addon tainted the path and are generally not fixable in addon code.
+
+### Freezes / performance
+
+Open investigation: a 20–40 s client freeze on entering Wintergrasp, worse with more players (it did not occur in a low-population battle). Not yet determined whether it is addon code or the client. Ruled out so far: the HealBot header-overflow error, shader compilation, and disk loading. Candidate client-side factors seen in `../../WTF/Config.wtf`: no `maxFPS` cap, `extShadowQuality 5`, `farclip 1277`.
+
+**The in-game Lua profiler does not work on this setup — do not use it.** With `scriptProfile` enabled, `GetAddOnCPUUsage` and `GetScriptCPUUsage` return near-constant values (per-addon ~0.1, total ~19) regardless of the interval since `ResetCPUUsage()` or what happened in it, so they cannot measure a freeze.
+
+**External thread sampler.** `_tools/wow-thread-sampler.py` logs, once per second, per-thread CPU (user+system) and disk read rate of the running `Wow.exe`. Start it in the background when the user says they are about to play, and stop it when asked:
+
+```
+python3 -I _tools/wow-thread-sampler.py "$(pgrep -x Wow.exe | head -1)" <logfile>
+```
+
+It exits when the game process exits or after 10 hours; `/reload` does not interrupt it. Ask the user for the approximate time of the freeze and read the log around it. Reading it: `dxvk-shader-*` threads busy means shader compilation; high `disk=` means asset loading; an unnamed thread reading 50–85 MB/s for a few seconds is a normal loading screen. The main thread (`Wow.exe*`) sits at ~97% of a core even when idle unless the frame rate is capped (`/console maxfps 60`), so without a cap it says nothing about load. Addon Lua also runs on the main thread, so "only the main thread is busy" does not separate client from addons — the decider for that is one run with all addons disabled.
+
 ## Conventions for changes
 
 - **Keep local patches minimal and surgical.** These are upstream addons; the existing fixes (`GearScore`, `HealBot`, `Chatter`) are small nil-guards and defensive checks around the failing line, not refactors. Follow that style so a patch stays easy to re-apply if an addon is replaced with a newer upstream copy.
