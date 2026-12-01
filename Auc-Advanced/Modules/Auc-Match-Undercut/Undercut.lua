@@ -96,6 +96,7 @@ function lib.GetMatchArray(hyperlink, marketprice, serverKey)
 	local overmarket = get("match.undermarket.overmarket")
 	local undermarket = get("match.undermarket.undermarket")
 	local usevalue = get("match.undercut.usevalue")
+	local ignoreovermarket = get("match.undercut.ignoreovermarket")
 	local undercut
 	if usevalue then
 		undercut = get("match.undercut.value")
@@ -117,7 +118,8 @@ function lib.GetMatchArray(hyperlink, marketprice, serverKey)
 	query.factor = factor
 	local data = QueryImage(query, serverKey)
 	competing = #data
-	local lowestBidOnly = matchprice
+	local lowestBidOnly
+	local lowestCompetitorBuyout
 	for i = 1, #data do
 		local item = data[i]
 		local buyout = item[CONST_BUYOUT]
@@ -126,8 +128,7 @@ function lib.GetMatchArray(hyperlink, marketprice, serverKey)
 			local bid = item[CONST_CURBID] -- should be non-nil
 			if bid == 0 then bid = item[CONST_MINBID] end -- should be non-nil
 			bid = bid / count
-			if bid < lowestBidOnly then lowestBidOnly = bid end -- faster than calling 'min' with 2 parameters
-			--lowestBidOnly = min(lowestBidOnly, bid/count)
+			if not lowestBidOnly or bid < lowestBidOnly then lowestBidOnly = bid end
 		else
 			buyout = buyout / count
 			if usevalue then
@@ -138,7 +139,17 @@ function lib.GetMatchArray(hyperlink, marketprice, serverKey)
 			if buyout <= 0 then
 				buyout = 1
 			end
-			if (buyout < matchprice) then
+			if ignoreovermarket then
+				if (buyout > minprice) then
+					if item[CONST_SELLER] ~= playerName then
+						if not lowestCompetitorBuyout or buyout < lowestCompetitorBuyout then
+							lowestCompetitorBuyout = buyout
+						end
+					end
+				elseif (buyout > 0) then
+					lowest = false
+				end
+			elseif (buyout < matchprice) then
 				if (buyout > minprice) then
 					if item[CONST_SELLER] ~= playerName then
 						matchprice = buyout
@@ -149,6 +160,9 @@ function lib.GetMatchArray(hyperlink, marketprice, serverKey)
 			end
 		end
 	end
+	if ignoreovermarket and lowestCompetitorBuyout then
+		matchprice = lowestCompetitorBuyout
+	end
 	if (marketprice > 0) then
 		marketdiff = floor((matchprice - marketprice) /marketprice *100 +0.5)
 	else
@@ -157,7 +171,7 @@ function lib.GetMatchArray(hyperlink, marketprice, serverKey)
 	local matchArray = {}
 	matchArray.value = matchprice
 	if lowest then
-		if matchprice<=lowestBidOnly then
+		if not lowestBidOnly or matchprice <= lowestBidOnly then
 			matchArray.returnstring = _TRANS('UCUT_Interface_UndercutLowestPrice'):format(marketdiff, "\n")--Undercut: %% change: %s%s Undercut: Lowest Price
 		else
 			matchArray.returnstring = _TRANS('UCUT_Interface_UndercutLowestBid'):format(marketdiff, "\n")--Undercut: %% change: %s%s Undercut: Lower bid-only auctions
@@ -216,6 +230,7 @@ function lib.OnLoad()
 	default("match.undercut.enable", true)
 	default("match.undermarket.undermarket", -20)
 	default("match.undermarket.overmarket", 10)
+	default("match.undercut.ignoreovermarket", true)
 	default("match.undermarket.undercut", 1)
 	default("match.undercut.tooltip", true)
 	default("match.undercut.model", "market")
@@ -246,6 +261,9 @@ function private.SetupConfigGui(gui)
 
 	gui:AddControl(id, "WideSlider", 0, 1, "match.undermarket.overmarket", 0, 100, 1, _TRANS('UCUT_Interface_MaxMarkup').." %d%%")--Max over market price (markup):
 	gui:AddTip(id, _TRANS('UCUT_HelpTooltip_MaxMarkup') )--This controls how much above the market price you are willing to mark up. If there is no competition, or the competition is marked up higher than this value Auctioneer will set the price to this value above market.
+
+	gui:AddControl(id, "Checkbox",   0, 1, "match.undercut.ignoreovermarket", "Ignore max markup when competition exists")
+	gui:AddTip(id, "When competing buyouts exist on the AH, undercut the cheapest one even if it is above the max markup limit. Max markup is still used when there is no competition.")
 
 	gui:AddControl(id, "Slider",     0, 1, "match.undermarket.undercut", 0, 20, 0.1, _TRANS('UCUT_Interface_UndercutMinimum').." %g%%")--Undercut:
 	gui:AddTip(id, _TRANS('UCUT_HelpTooltip_UndercutMinimum') )--This controls the minimum undercut.  Auctioneer will try to undercut the competition by this amount
