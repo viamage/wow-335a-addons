@@ -1,0 +1,29 @@
+name: Release WintergraspAssist
+
+on:
+  push:
+    tags:
+      - 'wga-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package WintergraspAssist.zip
+        run: |
+          zip -r WintergraspAssist.zip WintergraspAssist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" WintergraspAssist.zip \
+            --title "WintergraspAssist ${GITHUB_REF_NAME#wga-}" \
+            --notes "Extract \`WintergraspAssist.zip\` directly into your \`Interface/AddOns/\` folder." \
+            --generate-notes
