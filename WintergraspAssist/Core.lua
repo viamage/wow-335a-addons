@@ -25,8 +25,8 @@ local WORKSHOP_CONTESTED = 65
 local TOWER_INTACT = { [10] = true, [11] = true }
 local TOWER_DAMAGED = { [52] = true, [50] = true }     -- Horde-held, Alliance-held
 local TOWER_DESTROYED = { [53] = true, [51] = true }
--- Walls go 98 > 99 > 100 (seen). 89 and the gate (80) are assumed to step the same way.
-local WALL_DESTROYED = { [100] = true, [91] = true, [82] = true }
+-- Alliance walls/gate: 98>99>100, 89>90>91, 80>81>82. Horde: 95>96>97, 86>87>88, 77>78>79.
+local WALL_DESTROYED = { [100] = true, [91] = true, [82] = true, [97] = true, [88] = true, [79] = true }
 local GOOD = { r = 0.2, g = 1, b = 0.2 }
 local BAD = { r = 1, g = 0.2, b = 0.2 }
 local INFO = { r = 1, g = 0.8, b = 0 }
@@ -450,10 +450,13 @@ local function Refresh()
 		ResetBattleState()
 		if battle then
 			events:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-			Log("battle", "start")
+			Log("battle", "start|" .. now .. "|" .. (myFaction or "?"))
 		else
 			events:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-			Log("battle", "end")
+			Log("battle", "end|" .. now)
+			if db.record then
+				Print("battle recorded — /reload and run wg-upload to share")
+			end
 		end
 	end
 
