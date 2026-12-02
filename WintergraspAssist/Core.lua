@@ -531,7 +531,7 @@ end
 
 local function OwnerText(inBattle)
 	local owner = db.owner
-	if not owner then return "|cffaaaaaaowner ?|r" end
+	if not owner then return "|cffaaaaaaunknown|r" end
 	local s = (ICON[owner] or "") .. " " .. (COLOR[owner] or "") .. owner .. "|r"
 	if not inBattle and (not db.ownerTime or time() - db.ownerTime > 300) then
 		s = s .. " |cffaaaaaa(last known)|r"
@@ -763,7 +763,9 @@ local function Refresh()
 			timer = "|cffaaaaaaunknown|r"
 		end
 		lines[#lines + 1] = "|cffffd100Wintergrasp|r  " .. timer
-		lines[#lines + 1] = OwnerText()
+		if db.owner then
+			lines[#lines + 1] = OwnerText()
+		end
 	end
 
 	panel.text:SetText(table.concat(lines, "\n"))
