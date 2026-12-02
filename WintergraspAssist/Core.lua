@@ -1,7 +1,8 @@
 -- Wintergrasp Assist (WoW 3.3.5a)
--- Out of battle: time to next battle and fortress owner.
--- In battle: raid size, own group, towers, Tenacity, rank, nearby player estimate,
--- GUNNER button while in a vehicle, alerts when a workshop or tower icon changes.
+-- Idle: time to next battle and fortress owner.
+-- Premade (<1h, in WG + raid): countdown, defender, raid/in-WG counts, nearby players, last 3 RWs.
+-- Battle: towers, workshops, vehicles, Tenacity, rank, GUNNER button, JOIN NOW! invite alert, landmark alerts.
+-- Post-Battle (>=1h, in WG + raid): Premade info + session HKs, Deaths, and Honor gained.
 
 local ADDON = "WintergraspAssist"
 local ZONE_NAME = "Wintergrasp"        -- enUS client
@@ -31,9 +32,16 @@ local GOOD = { r = 0.2, g = 1, b = 0.2 }
 local BAD = { r = 1, g = 0.2, b = 0.2 }
 local INFO = { r = 1, g = 0.8, b = 0 }
 local PRE_BATTLE = { 900, 300, 60 }
+local PRE_BATTLE_PREMADE = { 30, 15 }
 local SEEN_WINDOW = 120
 local GUNNER_COOLDOWN = 5
 local LOG_MAX = 1000
+local WARNING_MAX = 3
+local PRE_RW_WINDOW = 300
+local PRE_RW_MAX = 5
+local INVITE_WARN_DELAY = 15
+local INVITE_DURATION = 20
+local META_INTERVAL = 60
 
 local COLOR = { Alliance = "|cff4d9bff", Horde = "|cffff4040" }
 local ICON = {
@@ -50,6 +58,8 @@ local db
 local myFaction, enemyFaction
 local inWG, inNorthrend = false, nil
 local battle = false
+local phase = "idle"       -- "idle" | "premade" | "battle" | "postbattle"
+local combatLogActive = false
 local lastRemaining
 local testMode = false
 
@@ -60,9 +70,13 @@ local towerSteps = {}      -- key -> icon changes seen (fallback for unknown ico
 local seenHostile, seenFriendly = {}, {}
 local lastGunnerYell = 0
 local lastWorldState, lastWorldStateTime = nil, 0
+local lastMetaTime = 0
 local lastWaitLogged
 local pendingAlerts = {}
-local lastWarning, lastWarningAuthor, lastWarningTime
+local warnings = {}        -- { { msg, author, time, norm, isCountdown }, ... } newest first (max 3)
+local preBattleWarnings = {} -- buffered premade RWs flushed at battle|start
+local inviteTime, inviteWarned = nil, false
+local sessionStartHK, sessionStartHonor, sessionDeaths = nil, nil, 0
 
 local panel, gunner
 local events = CreateFrame("Frame")
@@ -154,7 +168,7 @@ local function UpdateOwner(wait)
 	end
 end
 
-local function CheckPreBattle(remaining)
+local function CheckPreBattle(remaining, isPremade)
 	if lastRemaining and lastRemaining - remaining < 5 then
 		for i = 1, #PRE_BATTLE do
 			local t = PRE_BATTLE[i]
@@ -162,8 +176,134 @@ local function CheckPreBattle(remaining)
 				Alert("Wintergrasp battle in " .. FormatTime(t))
 			end
 		end
+		if isPremade then
+			for i = 1, #PRE_BATTLE_PREMADE do
+				local t = PRE_BATTLE_PREMADE[i]
+				if lastRemaining > t and remaining <= t then
+					Alert("Wintergrasp battle in " .. t .. "s!", INFO)
+				end
+			end
+		end
 	end
 	lastRemaining = remaining
+end
+
+------------------------------------------------------------------------
+-- raid warnings (last 3 deduplicated + pre-battle buffer) & session stats
+
+local function IsCountdownWarning(norm)
+	if strlen(norm) > 18 then return false end
+	if strmatch(norm, "^%d+s?$") or strmatch(norm, "^%d+%.+$") then return true end
+	if strmatch(norm, "^pull%s+in%s+%d+") or strmatch(norm, "^pull%s+%d+") then return true end
+	return false
+end
+
+local function SanitizeLogText(s)
+	s = gsub(strtrim(tostring(s or "")), "[|\r\n]+", " ")
+	if strlen(s) > 200 then s = strsub(s, 1, 200) end
+	return s
+end
+
+local function PushWarning(msg, author)
+	local clean = strtrim(tostring(msg or ""))
+	if clean == "" then return end
+	local norm = gsub(strlower(clean), "%s+", " ")
+	local now = GetTime()
+	local isCd = IsCountdownWarning(norm)
+
+	-- Deduplicate identical order: move to top with refreshed timestamp
+	local replaced = false
+	for i = 1, #warnings do
+		if warnings[i].norm == norm then
+			tremove(warnings, i)
+			tinsert(warnings, 1, { msg = clean, author = author or "?", time = now, norm = norm, isCountdown = isCd })
+			replaced = true
+			break
+		end
+	end
+
+	if not replaced then
+		if isCd and warnings[1] and warnings[1].isCountdown then
+			warnings[1] = { msg = clean, author = author or "?", time = now, norm = norm, isCountdown = true }
+		else
+			tinsert(warnings, 1, { msg = clean, author = author or "?", time = now, norm = norm, isCountdown = isCd })
+			while #warnings > WARNING_MAX do
+				tremove(warnings)
+			end
+		end
+	end
+
+	-- Record non-countdown tactical orders for AI battle summary
+	if not isCd then
+		local logMsg = SanitizeLogText(clean)
+		local logAuthor = SanitizeLogText(author or "?")
+		if battle then
+			Log("rw", logAuthor .. "|" .. logMsg)
+		elseif phase == "premade" then
+			local entry = { author = logAuthor, msg = logMsg, time = now }
+			if #preBattleWarnings >= PRE_RW_MAX then tremove(preBattleWarnings, 1) end
+			preBattleWarnings[#preBattleWarnings + 1] = entry
+		end
+	end
+end
+
+local function AppendWarnings(lines, t)
+	if #warnings == 0 then return end
+	local top = warnings[1]
+	lines[#lines + 1] = format("|cffff7f00RW %s (%s ago):|r\n|cffffffff%s|r",
+		top.author or "?", FormatTime(t - top.time), top.msg)
+	for i = 2, #warnings do
+		local w = warnings[i]
+		local short = w.msg
+		if strlen(short) > 48 then short = strsub(short, 1, 45) .. "..." end
+		lines[#lines + 1] = format("|cffaaaaaa· %s (%s)|r", short, FormatTime(t - w.time))
+	end
+end
+
+local function StartSessionStats()
+	local hk = GetPVPLifetimeStats and GetPVPLifetimeStats() or 0
+	local honor = GetHonorCurrency and GetHonorCurrency() or 0
+	sessionStartHK = hk
+	sessionStartHonor = honor
+	sessionDeaths = 0
+end
+
+local function ResetSessionStats()
+	sessionStartHK = nil
+	sessionStartHonor = nil
+	sessionDeaths = 0
+end
+
+local function GetSessionStats()
+	if not sessionStartHK then return 0, 0, 0 end
+	local hk = (GetPVPLifetimeStats and GetPVPLifetimeStats() or sessionStartHK) - sessionStartHK
+	local honor = (GetHonorCurrency and GetHonorCurrency() or sessionStartHonor) - sessionStartHonor
+	if hk < 0 then hk = 0 end
+	if honor < 0 then honor = 0 end
+	return hk, sessionDeaths, honor
+end
+
+local function UpdateInviteWatch(t)
+	local visible = StaticPopup_Visible and StaticPopup_Visible("BFMGR_INVITED_TO_ENTER")
+	if visible then
+		if not inviteTime then
+			inviteTime = t
+			inviteWarned = false
+		end
+		local elapsed = t - inviteTime
+		if elapsed >= INVITE_WARN_DELAY and not inviteWarned then
+			inviteWarned = true
+			Alert("JOIN NOW! Click Accept!", BAD)
+			PlaySound("ReadyCheck")
+		end
+		local left = INVITE_DURATION - floor(elapsed)
+		if left < 0 then left = 0 end
+		return left
+	else
+		inviteTime = nil
+		inviteWarned = false
+		return nil
+	end
 end
 
 ------------------------------------------------------------------------
@@ -399,15 +539,51 @@ local function OwnerText(inBattle)
 	return s
 end
 
-local function MyGroup()
+local function RaidSummary()
 	local n = GetNumRaidMembers()
-	if n == 0 then return 0, nil end
+	if n == 0 then return 0, nil, 0, 0, 0 end
 	local me = UnitName("player")
+	local myGroup, inWGCount, deadCount, offlineCount = nil, 0, 0, 0
 	for i = 1, n do
-		local name, _, subgroup = GetRaidRosterInfo(i)
-		if name == me then return n, subgroup end
+		local name, _, subgroup, _, _, _, zone, online, isDead = GetRaidRosterInfo(i)
+		if name == me then myGroup = subgroup end
+		if not online then
+			offlineCount = offlineCount + 1
+		else
+			if zone == ZONE_NAME then inWGCount = inWGCount + 1 end
+			if isDead then deadCount = deadCount + 1 end
+		end
 	end
-	return n, nil
+	return n, myGroup, inWGCount, deadCount, offlineCount
+end
+
+local function AppendRaidLines(lines, n, group, inWGCount, deadCount, offlineCount)
+	if n > 0 then
+		lines[#lines + 1] = format("Raid: |cffffffff%d/40|r   My group: |cffffffff%s|r", n, group or "?")
+		local extra = ""
+		if deadCount > 0 and offlineCount > 0 then
+			extra = format(" |cffaaaaaa(%d dead, %d off)|r", deadCount, offlineCount)
+		elseif deadCount > 0 then
+			extra = format(" |cffaaaaaa(%d dead)|r", deadCount)
+		elseif offlineCount > 0 then
+			extra = format(" |cffaaaaaa(%d off)|r", offlineCount)
+		end
+		lines[#lines + 1] = format("In WG: |cffffffff%d/%d|r%s", inWGCount, n, extra)
+	else
+		lines[#lines + 1] = "Raid: |cffff4040not in a raid|r"
+	end
+end
+
+local function SetCombatLogActive(want)
+	if want == combatLogActive then return end
+	combatLogActive = want
+	if want then
+		events:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+	else
+		events:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+		wipe(seenHostile)
+		wipe(seenFriendly)
+	end
 end
 
 local function Refresh()
@@ -418,6 +594,7 @@ local function Refresh()
 		enemyFaction = (myFaction == "Alliance") and "Horde" or "Alliance"
 	end
 	local now = time()
+	local t = GetTime()
 	local wait = GetWintergraspWaitTime()
 	if wait and wait <= 0 then wait = nil end
 
@@ -426,9 +603,21 @@ local function Refresh()
 	end
 	lastWaitLogged = wait
 
+	local n, group, inWGCount, deadCount, offlineCount = RaidSummary()
+	local newPhase
+	if inWG and not wait then
+		newPhase = "battle"
+	elseif inWG and n > 0 and wait and wait < 3600 then
+		newPhase = "premade"
+	elseif inWG and n > 0 and wait and wait >= 3600 then
+		newPhase = "postbattle"
+	else
+		newPhase = "idle"
+	end
+
 	if wait then
 		db.nextBattle = now + wait
-		CheckPreBattle(wait)
+		CheckPreBattle(wait, newPhase == "premade")
 	else
 		lastRemaining = nil
 	end
@@ -444,15 +633,36 @@ local function Refresh()
 		UpdateOwner(wait)
 	end
 
-	local nowBattle = inWG and not wait
+	SetCombatLogActive(newPhase ~= "idle")
+
+	if newPhase ~= phase then
+		local prevPhase = phase
+		phase = newPhase
+		if newPhase == "idle" then
+			ResetSessionStats()
+		elseif newPhase == "postbattle" and not sessionStartHK then
+			StartSessionStats()
+		end
+	end
+
+	local nowBattle = (newPhase == "battle")
 	if nowBattle ~= battle then
 		battle = nowBattle
 		ResetBattleState()
 		if battle then
-			events:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+			StartSessionStats()
+			lastMetaTime = 0
 			Log("battle", "start|" .. now .. "|" .. (myFaction or "?"))
+			for i = 1, #preBattleWarnings do
+				local w = preBattleWarnings[i]
+				if t - w.time <= PRE_RW_WINDOW then
+					Log("pre-rw", w.author .. "|" .. w.msg)
+				end
+			end
+			wipe(preBattleWarnings)
 		else
-			events:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+			local hk, deaths, honor = GetSessionStats()
+			Log("stats", format("hk=%d|deaths=%d|honor=%d", hk, deaths, honor))
 			Log("battle", "end|" .. now)
 			if db.record then
 				Print("battle recorded — /reload and run wg-upload to share")
@@ -460,11 +670,17 @@ local function Refresh()
 		end
 	end
 
+	local inviteLeft = UpdateInviteWatch(t)
 	local lines = {}
-	if battle then
+
+	if inviteLeft ~= nil then
+		lines[#lines + 1] = format("|cffff2020JOIN NOW! Click Accept (%ds)|r", inviteLeft)
+	end
+
+	if phase == "battle" then
 		FlushAlerts()
-		lines[1] = "|cffffd100Wintergrasp|r  |cff40ff40BATTLE|r" .. (timeLeft and ("  |cffffffff" .. timeLeft .. "|r") or "")
-		lines[2] = "Defender: " .. OwnerText(true)
+		lines[#lines + 1] = "|cffffd100Wintergrasp|r  |cff40ff40BATTLE|r" .. (timeLeft and ("  |cffffffff" .. timeLeft .. "|r") or "")
+		lines[#lines + 1] = "Defender: " .. OwnerText(true)
 
 		if not (WorldMapFrame and WorldMapFrame:IsShown()) and GetMapInfo() ~= MAP_FILE then
 			SetMapToCurrentZone()
@@ -472,12 +688,7 @@ local function Refresh()
 		ScanLandmarks()
 		LogWorldState()
 
-		local n, group = MyGroup()
-		if n > 0 then
-			lines[#lines + 1] = format("Raid: |cffffffff%d/40|r   My group: |cffffffff%s|r", n, group or "?")
-		else
-			lines[#lines + 1] = "Raid: |cffff4040not in a raid|r"
-		end
+		AppendRaidLines(lines, n, group, inWGCount, deadCount, offlineCount)
 
 		local down, damaged = TowerCounts()
 		lines[#lines + 1] = format("Towers down: |cffffffff%d/3|r%s", down,
@@ -493,8 +704,8 @@ local function Refresh()
 				COLOR.Alliance, vehicles.Alliance or "?", COLOR.Horde, vehicles.Horde or "?")
 		end
 
-		local ten = BuffStacks(SPELL_TENACITY)
-		lines[#lines + 1] = "Tenacity: |cffffffff" .. (ten or 0) .. "|r"
+		local ten = BuffStacks(SPELL_TENACITY) or 0
+		lines[#lines + 1] = "Tenacity: |cffffffff" .. ten .. "|r"
 
 		local rank = "none (no vehicles)"
 		for i = 1, #RANKS do
@@ -502,15 +713,44 @@ local function Refresh()
 		end
 		lines[#lines + 1] = "Rank: |cffffffff" .. rank .. "|r"
 
-		local t = GetTime()
 		local friendly, hostile = CountRecent(seenFriendly, t), CountRecent(seenHostile, t)
 		lines[#lines + 1] = format("Nearby (2 min): %s%d|r vs %s%d|r",
 			COLOR[myFaction] or "", friendly, COLOR[enemyFaction] or "", hostile)
 
-		if lastWarning then
-			lines[#lines + 1] = format("|cffff7f00RW %s (%s ago):|r\n|cffffffff%s|r",
-				lastWarningAuthor or "?", FormatTime(t - lastWarningTime), lastWarning)
+		if t - lastMetaTime >= META_INTERVAL then
+			lastMetaTime = t
+			Log("meta", format("raid=%d|inWG=%d|ten=%d|near=%d/%d", n, inWGCount, ten, friendly, hostile))
 		end
+
+		AppendWarnings(lines, t)
+	elseif phase == "premade" then
+		lines[#lines + 1] = "|cffffd100Wintergrasp|r  |cff66ccffPREMADE|r  |cffffffff" .. FormatTime(wait) .. "|r"
+		local role = ""
+		if db.owner then
+			role = (db.owner == myFaction) and " |cff40ff40(Defending)|r" or " |cffff9900(Attacking)|r"
+		end
+		lines[#lines + 1] = "Defender: " .. OwnerText(false) .. role
+		AppendRaidLines(lines, n, group, inWGCount, deadCount, offlineCount)
+
+		local friendly, hostile = CountRecent(seenFriendly, t), CountRecent(seenHostile, t)
+		lines[#lines + 1] = format("Nearby (2 min): %s%d|r vs %s%d|r",
+			COLOR[myFaction] or "", friendly, COLOR[enemyFaction] or "", hostile)
+
+		AppendWarnings(lines, t)
+	elseif phase == "postbattle" then
+		lines[#lines + 1] = "|cffffd100Wintergrasp|r  |cffffaa40POST-BATTLE|r  |cffffffff" .. FormatTime(wait) .. "|r"
+		lines[#lines + 1] = "Owner: " .. OwnerText(false)
+		AppendRaidLines(lines, n, group, inWGCount, deadCount, offlineCount)
+
+		local hk, deaths, honor = GetSessionStats()
+		lines[#lines + 1] = format("HK: |cffffffff%d|r   Deaths: |cffffffff%d|r   Honor: |cff40ff40+%d|r",
+			hk, deaths, honor)
+
+		local friendly, hostile = CountRecent(seenFriendly, t), CountRecent(seenHostile, t)
+		lines[#lines + 1] = format("Nearby (2 min): %s%d|r vs %s%d|r",
+			COLOR[myFaction] or "", friendly, COLOR[enemyFaction] or "", hostile)
+
+		AppendWarnings(lines, t)
 	else
 		local timer
 		if wait then
@@ -522,8 +762,8 @@ local function Refresh()
 		else
 			timer = "|cffaaaaaaunknown|r"
 		end
-		lines[1] = "|cffffd100Wintergrasp|r  " .. timer
-		lines[2] = OwnerText()
+		lines[#lines + 1] = "|cffffd100Wintergrasp|r  " .. timer
+		lines[#lines + 1] = OwnerText()
 	end
 
 	panel.text:SetText(table.concat(lines, "\n"))
@@ -622,7 +862,17 @@ events:SetScript("OnEvent", function(self, event, ...)
 		end
 	elseif event == "CHAT_MSG_RAID_WARNING" then
 		local msg, author = ...
-		lastWarning, lastWarningAuthor, lastWarningTime = msg, author, GetTime()
+		PushWarning(msg, author)
+	elseif event == "PLAYER_DEAD" then
+		if sessionStartHK then
+			sessionDeaths = sessionDeaths + 1
+		end
+	elseif event == "BATTLEFIELD_MGR_ENTRY_INVITE" then
+		inviteTime = GetTime()
+		inviteWarned = false
+	elseif event == "BATTLEFIELD_MGR_ENTERED" then
+		inviteTime = nil
+		inviteWarned = false
 	elseif event == "WORLD_MAP_UPDATE" then
 		if battle then ScanLandmarks() end
 	elseif event == "UPDATE_WORLD_STATES" then
@@ -662,6 +912,9 @@ events:RegisterEvent("ADDON_LOADED")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
 events:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 events:RegisterEvent("CHAT_MSG_RAID_WARNING")
+events:RegisterEvent("PLAYER_DEAD")
+events:RegisterEvent("BATTLEFIELD_MGR_ENTRY_INVITE")
+events:RegisterEvent("BATTLEFIELD_MGR_ENTERED")
 events:RegisterEvent("WORLD_MAP_UPDATE")
 events:RegisterEvent("UPDATE_WORLD_STATES")
 events:RegisterEvent("UNIT_ENTERED_VEHICLE")
