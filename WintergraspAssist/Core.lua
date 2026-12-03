@@ -667,7 +667,7 @@ local function Refresh()
 			Log("stats", format("hk=%d|deaths=%d|honor=%d", hk, deaths, honor))
 			Log("battle", "end|" .. now)
 			if db.record then
-				Print("battle recorded — /reload and run wg-upload to share")
+				Print("battle recorded — /reload and upload at wow.ciemnosc.com/report")
 			end
 		end
 	end
@@ -959,7 +959,7 @@ events:SetScript("OnEvent", function(self, event, ...)
 		WintergraspAssistDB = WintergraspAssistDB or {}
 		db = WintergraspAssistDB
 		if db.shown == nil then db.shown = true end
-		if db.record == nil then db.record = false end
+		if db.record == nil then db.record = true end
 		db.log = db.log or {}
 		CreatePanel()
 		self:UnregisterEvent("ADDON_LOADED")
