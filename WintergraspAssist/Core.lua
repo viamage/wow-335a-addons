@@ -3,6 +3,7 @@
 -- Premade (<1h, in WG + raid): countdown, defender, raid/in-WG counts, nearby players, last 3 RWs.
 -- Battle: towers, workshops, vehicles, Tenacity, rank, GUNNER button, JOIN NOW! invite alert, landmark alerts.
 -- Post-Battle (>=1h, in WG + raid): Premade info + session HKs, Deaths, and Honor gained.
+-- Hunting (in WG + party, between battles): Post-Battle info with fresh HK/Deaths/Honor, no raid warnings.
 
 local ADDON = "WintergraspAssist"
 local ZONE_NAME = "Wintergrasp"        -- enUS client
@@ -31,11 +32,18 @@ local WALL_DESTROYED = { [100] = true, [91] = true, [82] = true, [97] = true, [8
 local GOOD = { r = 0.2, g = 1, b = 0.2 }
 local BAD = { r = 1, g = 0.2, b = 0.2 }
 local INFO = { r = 1, g = 0.8, b = 0 }
-local PRE_BATTLE = { 900, 300, 60 }
-local PRE_BATTLE_PREMADE = { 30, 15 }
+local PRE_BATTLE_PRESETS = { 1800, 900, 600, 300, 120, 60 }
+local PRE_BATTLE_PREMADE_PRESETS = { 30, 15 }
+local PRE_BATTLE_DEFAULTS = {
+	[1800] = false, [900] = true, [600] = false,
+	[300] = true, [120] = false, [60] = true,
+	[30] = true, [15] = true,
+}
 local SEEN_WINDOW = 120
 local GUNNER_COOLDOWN = 5
-local LOG_MAX = 1000
+local LOG_MAX = 2000
+local WS_HEARTBEAT = 30
+local WS_VEHICLE_THROTTLE = 3
 local WARNING_MAX = 3
 local PRE_RW_WINDOW = 300
 local PRE_RW_MAX = 5
@@ -60,7 +68,7 @@ local db
 local myFaction, enemyFaction
 local inWG, inNorthrend = false, nil
 local battle = false
-local phase = "idle"       -- "idle" | "premade" | "battle" | "postbattle"
+local phase = "idle"       -- "idle" | "premade" | "battle" | "postbattle" | "hunting"
 local combatLogActive = false
 local lastRemaining
 local testMode = false
@@ -71,7 +79,7 @@ local workshopOwner = {}   -- key -> faction that last held the workshop
 local towerSteps = {}      -- key -> icon changes seen (fallback for unknown icons)
 local seenHostile, seenFriendly = {}, {}
 local lastGunnerYell = 0
-local lastWorldState, lastWorldStateTime = nil, 0
+local lastWorldState, lastWorldStateVeh, lastWorldStateTime = nil, nil, 0
 local lastMetaTime = 0
 local lastWaitLogged
 local pendingAlerts = {}
@@ -80,7 +88,7 @@ local preBattleWarnings = {} -- buffered premade RWs flushed at battle|start
 local inviteTime, inviteWarned = nil, false
 local sessionStartHK, sessionStartHonor, sessionDeaths = nil, nil, 0
 
-local panel, gunner
+local panel, gunner, optionsPanel
 local events = CreateFrame("Frame")
 
 ------------------------------------------------------------------------
@@ -98,11 +106,66 @@ local function Log(kind, data)
 end
 
 local function Alert(msg, color)
-	if RaidNotice_AddMessage and RaidWarningFrame then
-		RaidNotice_AddMessage(RaidWarningFrame, msg, color or ChatTypeInfo["RAID_WARNING"])
+	local a = db and db.alerts
+	if not a or a.banner then
+		if RaidNotice_AddMessage and RaidWarningFrame then
+			RaidNotice_AddMessage(RaidWarningFrame, msg, color or ChatTypeInfo["RAID_WARNING"])
+		end
 	end
-	PlaySound("RaidWarning")
-	Print(msg)
+	if not a or a.sound then
+		PlaySound("RaidWarning")
+	end
+	if not a or a.chat then
+		Print(msg)
+	end
+end
+
+local function ResetAlertDefaults()
+	local pb = {}
+	for k, v in pairs(PRE_BATTLE_DEFAULTS) do pb[k] = v end
+	db.alerts = {
+		workshops = true,
+		towers = true,
+		walls = true,
+		invite = true,
+		banner = true,
+		chat = true,
+		sound = true,
+		preBattle = pb,
+		customPreBattle = "",
+	}
+end
+
+local function InitSettings()
+	if type(db.alerts) ~= "table" then
+		ResetAlertDefaults()
+		return
+	end
+	local a = db.alerts
+	if a.workshops == nil then a.workshops = true end
+	if a.towers == nil then a.towers = true end
+	if a.walls == nil then a.walls = true end
+	if a.invite == nil then a.invite = true end
+	if a.banner == nil then a.banner = true end
+	if a.chat == nil then a.chat = true end
+	if a.sound == nil then a.sound = true end
+	if type(a.preBattle) ~= "table" then a.preBattle = {} end
+	for k, v in pairs(PRE_BATTLE_DEFAULTS) do
+		if a.preBattle[k] == nil then a.preBattle[k] = v end
+	end
+	if a.customPreBattle == nil then a.customPreBattle = "" end
+end
+
+local function ParseCustomPreBattle(str)
+	local out = {}
+	if type(str) ~= "string" or str == "" then return out end
+	for tok in string.gmatch(str, "[^,%s;]+") do
+		local m = tonumber(tok)
+		if m and m >= 1 and m <= 180 then
+			out[#out + 1] = floor(m * 60 + 0.5)
+		end
+	end
+	return out
 end
 
 local function FormatTime(s)
@@ -172,16 +235,28 @@ end
 
 local function CheckPreBattle(remaining, isPremade)
 	if lastRemaining and lastRemaining - remaining < 5 then
-		for i = 1, #PRE_BATTLE do
-			local t = PRE_BATTLE[i]
-			if lastRemaining > t and remaining <= t then
+		local a = db.alerts
+		local pb = a.preBattle
+		local fired = {}
+		for i = 1, #PRE_BATTLE_PRESETS do
+			local t = PRE_BATTLE_PRESETS[i]
+			if pb[t] and lastRemaining > t and remaining <= t then
+				fired[t] = true
+				Alert("Wintergrasp battle in " .. FormatTime(t))
+			end
+		end
+		local custom = ParseCustomPreBattle(a.customPreBattle)
+		for i = 1, #custom do
+			local t = custom[i]
+			if not fired[t] and lastRemaining > t and remaining <= t then
+				fired[t] = true
 				Alert("Wintergrasp battle in " .. FormatTime(t))
 			end
 		end
 		if isPremade then
-			for i = 1, #PRE_BATTLE_PREMADE do
-				local t = PRE_BATTLE_PREMADE[i]
-				if lastRemaining > t and remaining <= t then
+			for i = 1, #PRE_BATTLE_PREMADE_PRESETS do
+				local t = PRE_BATTLE_PREMADE_PRESETS[i]
+				if pb[t] and lastRemaining > t and remaining <= t then
 					Alert("Wintergrasp battle in " .. t .. "s!", INFO)
 				end
 			end
@@ -295,8 +370,10 @@ local function UpdateInviteWatch(t)
 		local elapsed = t - inviteTime
 		if elapsed >= INVITE_WARN_DELAY and not inviteWarned then
 			inviteWarned = true
-			Alert("JOIN NOW! Click Accept!", BAD)
-			PlaySound("ReadyCheck")
+			if db.alerts.invite then
+				Alert("JOIN NOW! Click Accept!", BAD)
+				if db.alerts.sound then PlaySound("ReadyCheck") end
+			end
 		end
 		local left = INVITE_DURATION - floor(elapsed)
 		if left < 0 then left = 0 end
@@ -320,6 +397,8 @@ local function ResetBattleState()
 	wipe(towerSteps)
 	wipe(pendingAlerts)
 	lastWorldState = nil
+	lastWorldStateVeh = nil
+	lastWorldStateTime = 0
 end
 
 local function TowerState(key, tex)
@@ -346,41 +425,44 @@ end
 
 local function LandmarkChanged(key, name, old, tex, x)
 	local short = gsub(name, " Vehicle", "")
+	local a = db.alerts
 	if strfind(name, "Workshop", 1, true) then
 		local newOwner = WORKSHOP_OWNER[tex]
 		if newOwner then
 			workshopOwner[key] = newOwner
 			-- a capture always passes through grey; a direct flip is the end-of-battle reset
-			if not WORKSHOP_OWNER[old] then
+			if a.workshops and not WORKSHOP_OWNER[old] then
 				if newOwner == myFaction then
 					Queue(short .. ": OURS", GOOD)
 				else
 					Queue(short .. ": LOST to " .. newOwner, BAD)
 				end
 			end
-		elseif tex == WORKSHOP_CONTESTED then
-			local prev = WORKSHOP_OWNER[old] or workshopOwner[key]
-			if prev == myFaction then
-				Queue(short .. ": UNDER ATTACK (grey)", BAD)
-			elseif prev then
-				Queue(short .. ": we are capturing (grey)", GOOD)
+		elseif a.workshops then
+			if tex == WORKSHOP_CONTESTED then
+				local prev = WORKSHOP_OWNER[old] or workshopOwner[key]
+				if prev == myFaction then
+					Queue(short .. ": UNDER ATTACK (grey)", BAD)
+				elseif prev then
+					Queue(short .. ": we are capturing (grey)", GOOD)
+				else
+					Queue(short .. ": contested (grey)", INFO)
+				end
 			else
-				Queue(short .. ": contested (grey)", INFO)
+				Queue(short .. ": changed", INFO)
 			end
-		else
-			Queue(short .. ": changed", INFO)
 		end
 	elseif strfind(name, "Tower", 1, true) then
 		towerSteps[key] = (towerSteps[key] or 0) + 1
 		local state = TowerState(key, tex)
-		if state > 0 then
+		if a.towers and state > 0 then
 			-- southern towers belong to the attackers, fortress towers to the defenders
 			local south = MatchesAny(name, SOUTH_TOWERS)
 			local defending = (db.owner == myFaction)
 			local mine = (south and not defending) or (not south and defending)
 			Queue(short .. (state == 2 and ": DESTROYED" or ": damaged"), mine and BAD or GOOD)
 		end
-	elseif WALL_DESTROYED[tex] and (strfind(name, "Wall", 1, true) or strfind(name, "Gate", 1, true)) then
+	elseif a.walls and WALL_DESTROYED[tex] and (strfind(name, "Wall", 1, true) or strfind(name, "Gate", 1, true)) then
 		local side = (x < 0.49 and " (west)") or (x > 0.51 and " (east)") or " (center)"
 		local what = strfind(name, "Gate", 1, true) and "Fortress GATE DESTROYED" or ("Fortress wall BREACHED" .. side)
 		Queue(what, (db.owner == myFaction) and BAD or GOOD)
@@ -467,15 +549,23 @@ end
 local function LogWorldState()
 	if not db.record or not inWG then return end
 	local now = GetTime()
-	if now - lastWorldStateTime < 30 then return end
-	local parts = {}
+	local elapsed = now - lastWorldStateTime
+	if elapsed < WS_VEHICLE_THROTTLE then return end
+	local parts, vehParts = {}, {}
 	for i = 1, GetNumWorldStateUI() do
 		local uiType, state, text, icon = GetWorldStateUIInfo(i)
 		parts[#parts + 1] = i .. ":" .. tostring(uiType) .. ":" .. tostring(state) .. ":" .. tostring(text) .. ":" .. tostring(icon)
+		if text and strfind(text, "^Vehicles:") then
+			vehParts[#vehParts + 1] = i .. ":" .. text .. ":" .. tostring(icon)
+		end
 	end
 	local s = table.concat(parts, " ; ")
+	local vehKey = table.concat(vehParts, "|")
+	local vehChanged = (vehKey ~= lastWorldStateVeh)
+	if not vehChanged and elapsed < WS_HEARTBEAT then return end
 	if s ~= lastWorldState then
 		lastWorldState = s
+		lastWorldStateVeh = vehKey
 		lastWorldStateTime = now
 		Log("ws", s)
 	end
@@ -576,6 +666,46 @@ local function AppendRaidLines(lines, n, group, inWGCount, deadCount, offlineCou
 	end
 end
 
+local function PartySummary()
+	local p = GetNumPartyMembers()
+	if p == 0 then return 0, nil, 0, 0 end
+	local total = p + 1
+	local checkMap = (GetMapInfo() == MAP_FILE)
+	local inWGCount = checkMap and (inWG and 1 or 0) or nil
+	local deadCount = UnitIsDeadOrGhost("player") and 1 or 0
+	local offlineCount = 0
+	for i = 1, p do
+		local unit = "party" .. i
+		if not UnitIsConnected(unit) then
+			offlineCount = offlineCount + 1
+		else
+			if UnitIsDeadOrGhost(unit) then deadCount = deadCount + 1 end
+			if checkMap then
+				local x, y = GetPlayerMapPosition(unit)
+				if (x and x > 0) or (y and y > 0) then
+					inWGCount = inWGCount + 1
+				end
+			end
+		end
+	end
+	return total, inWGCount, deadCount, offlineCount
+end
+
+local function AppendPartyLines(lines, total, inWGCount, deadCount, offlineCount)
+	local extra = ""
+	if deadCount > 0 and offlineCount > 0 then
+		extra = format(" |cffaaaaaa(%d dead, %d off)|r", deadCount, offlineCount)
+	elseif deadCount > 0 then
+		extra = format(" |cffaaaaaa(%d dead)|r", deadCount)
+	elseif offlineCount > 0 then
+		extra = format(" |cffaaaaaa(%d off)|r", offlineCount)
+	end
+	lines[#lines + 1] = format("Party: |cffffffff%d/5|r%s", total, extra)
+	if inWGCount then
+		lines[#lines + 1] = format("In WG: |cffffffff%d/%d|r", inWGCount, total)
+	end
+end
+
 local function SetCombatLogActive(want)
 	if want == combatLogActive then return end
 	combatLogActive = want
@@ -606,6 +736,12 @@ local function Refresh()
 	lastWaitLogged = wait
 
 	local n, group, inWGCount, deadCount, offlineCount = RaidSummary()
+	local partyN, partyInWG, partyDead, partyOff
+	if n == 0 then
+		partyN, partyInWG, partyDead, partyOff = PartySummary()
+	else
+		partyN = 0
+	end
 	local newPhase
 	if inWG and not wait then
 		newPhase = "battle"
@@ -613,6 +749,8 @@ local function Refresh()
 		newPhase = "premade"
 	elseif inWG and n > 0 and wait and wait >= 3600 then
 		newPhase = "postbattle"
+	elseif inWG and n == 0 and partyN > 0 and wait then
+		newPhase = "hunting"
 	else
 		newPhase = "idle"
 	end
@@ -642,6 +780,8 @@ local function Refresh()
 		phase = newPhase
 		if newPhase == "idle" then
 			ResetSessionStats()
+		elseif newPhase == "hunting" then
+			StartSessionStats()
 		elseif newPhase == "postbattle" and not sessionStartHK then
 			StartSessionStats()
 		end
@@ -753,6 +893,18 @@ local function Refresh()
 			COLOR[myFaction] or "", friendly, COLOR[enemyFaction] or "", hostile)
 
 		AppendWarnings(lines, t)
+	elseif phase == "hunting" then
+		lines[#lines + 1] = "|cffffd100Wintergrasp|r  |cffff5555HUNTING|r  |cffffffff" .. FormatTime(wait) .. "|r"
+		lines[#lines + 1] = "Owner: " .. OwnerText(false)
+		AppendPartyLines(lines, partyN, partyInWG, partyDead, partyOff)
+
+		local hk, deaths, honor = GetSessionStats()
+		lines[#lines + 1] = format("HK: |cffffffff%d|r   Deaths: |cffffffff%d|r   Honor: |cff40ff40+%d|r",
+			hk, deaths, honor)
+
+		local friendly, hostile = CountRecent(seenFriendly, t), CountRecent(seenHostile, t)
+		lines[#lines + 1] = format("Nearby (2 min): %s%d|r vs %s%d|r",
+			COLOR[myFaction] or "", friendly, COLOR[enemyFaction] or "", hostile)
 	else
 		local timer
 		if wait then
@@ -896,6 +1048,155 @@ local function CreatePanel()
 end
 
 ------------------------------------------------------------------------
+-- options panel (Interface -> AddOns -> Wintergrasp Assist)
+
+local function CreateOptionsPanel()
+	local opt = CreateFrame("Frame", "WintergraspAssistOptionsPanel", UIParent)
+	opt.name = "Wintergrasp Assist"
+	optionsPanel = opt
+
+	local title = opt:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+	title:SetPoint("TOPLEFT", 16, -16)
+	title:SetText("Wintergrasp Assist")
+
+	local subtitle = opt:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+	subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
+	subtitle:SetText("Configure battle alerts, pre-battle countdowns, and alert output.")
+
+	local checkboxes = {}
+	local function AddCheck(id, label, x, y, getFn, setFn)
+		local name = "WintergraspAssistOpt_" .. id
+		local cb = CreateFrame("CheckButton", name, opt, "InterfaceOptionsCheckButtonTemplate")
+		cb:SetPoint("TOPLEFT", opt, "TOPLEFT", x, y)
+		_G[name .. "Text"]:SetText(label)
+		cb:SetScript("OnClick", function(self)
+			setFn(not not self:GetChecked())
+		end)
+		cb._get = getFn
+		checkboxes[#checkboxes + 1] = cb
+		return cb
+	end
+
+	local function AddHeader(text, y)
+		local fs = opt:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+		fs:SetPoint("TOPLEFT", opt, "TOPLEFT", 16, y)
+		fs:SetText(text)
+		return fs
+	end
+
+	-- Battle alerts
+	AddHeader("Battle Alerts", -66)
+	AddCheck("Workshops", "Workshops (captured, lost, contested)", 16, -86,
+		function() return db.alerts.workshops end,
+		function(v) db.alerts.workshops = v end)
+	AddCheck("Towers", "Towers (damaged, destroyed)", 300, -86,
+		function() return db.alerts.towers end,
+		function(v) db.alerts.towers = v end)
+	AddCheck("Walls", "Fortress walls & gate breaches", 16, -112,
+		function() return db.alerts.walls end,
+		function(v) db.alerts.walls = v end)
+	AddCheck("Invite", "Queue invite (JOIN NOW!)", 300, -112,
+		function() return db.alerts.invite end,
+		function(v) db.alerts.invite = v end)
+
+	-- Pre-battle countdown warnings
+	AddHeader("Pre-Battle Countdown Warnings", -150)
+	AddCheck("PB1800", "30 min", 16, -170,
+		function() return db.alerts.preBattle[1800] end,
+		function(v) db.alerts.preBattle[1800] = v end)
+	AddCheck("PB900", "15 min", 130, -170,
+		function() return db.alerts.preBattle[900] end,
+		function(v) db.alerts.preBattle[900] = v end)
+	AddCheck("PB600", "10 min", 244, -170,
+		function() return db.alerts.preBattle[600] end,
+		function(v) db.alerts.preBattle[600] = v end)
+	AddCheck("PB300", "5 min", 16, -196,
+		function() return db.alerts.preBattle[300] end,
+		function(v) db.alerts.preBattle[300] = v end)
+	AddCheck("PB120", "2 min", 130, -196,
+		function() return db.alerts.preBattle[120] end,
+		function(v) db.alerts.preBattle[120] = v end)
+	AddCheck("PB60", "1 min", 244, -196,
+		function() return db.alerts.preBattle[60] end,
+		function(v) db.alerts.preBattle[60] = v end)
+	AddCheck("PB30", "30 sec (premade)", 16, -222,
+		function() return db.alerts.preBattle[30] end,
+		function(v) db.alerts.preBattle[30] = v end)
+	AddCheck("PB15", "15 sec (premade)", 190, -222,
+		function() return db.alerts.preBattle[15] end,
+		function(v) db.alerts.preBattle[15] = v end)
+
+	local customLabel = opt:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+	customLabel:SetPoint("TOPLEFT", opt, "TOPLEFT", 18, -254)
+	customLabel:SetText("Custom minutes (comma-separated, e.g. 20, 3):")
+
+	local customBox = CreateFrame("EditBox", "WintergraspAssistOpt_CustomPB", opt, "InputBoxTemplate")
+	customBox:SetPoint("TOPLEFT", opt, "TOPLEFT", 24, -270)
+	customBox:SetWidth(200)
+	customBox:SetHeight(22)
+	customBox:SetAutoFocus(false)
+	customBox:SetMaxLetters(60)
+	local function SaveCustom(self)
+		db.alerts.customPreBattle = strtrim(self:GetText() or "")
+	end
+	customBox:SetScript("OnEnterPressed", function(self)
+		SaveCustom(self)
+		self:ClearFocus()
+	end)
+	customBox:SetScript("OnEditFocusLost", SaveCustom)
+	customBox:SetScript("OnEscapePressed", function(self)
+		self:SetText(db.alerts.customPreBattle or "")
+		self:ClearFocus()
+	end)
+
+	-- Alert output channels
+	AddHeader("Alert Output", -306)
+	AddCheck("OutBanner", "Screen banner", 16, -326,
+		function() return db.alerts.banner end,
+		function(v) db.alerts.banner = v end)
+	AddCheck("OutChat", "Chat message", 150, -326,
+		function() return db.alerts.chat end,
+		function(v) db.alerts.chat = v end)
+	AddCheck("OutSound", "Sound", 284, -326,
+		function() return db.alerts.sound end,
+		function(v) db.alerts.sound = v end)
+
+	-- Battle recording
+	AddHeader("Battle Recording", -364)
+	AddCheck("Record", "Record battles for wow.ciemnosc.com", 16, -384,
+		function() return db.record end,
+		function(v) db.record = v end)
+
+	-- Test Alert button
+	local testBtn = CreateFrame("Button", nil, opt, "UIPanelButtonTemplate")
+	testBtn:SetPoint("TOPLEFT", opt, "TOPLEFT", 16, -424)
+	testBtn:SetWidth(110)
+	testBtn:SetHeight(24)
+	testBtn:SetText("Test Alert")
+	testBtn:SetScript("OnClick", function()
+		Alert("Sunken Ring Workshop: OURS (test)", GOOD)
+	end)
+
+	opt.refresh = function()
+		for i = 1, #checkboxes do
+			checkboxes[i]:SetChecked(checkboxes[i]._get() and true or false)
+		end
+		customBox:SetText(db.alerts.customPreBattle or "")
+	end
+
+	opt.default = function()
+		ResetAlertDefaults()
+		db.record = true
+		opt.refresh()
+	end
+
+	opt:SetScript("OnShow", opt.refresh)
+	if InterfaceOptions_AddCategory then
+		InterfaceOptions_AddCategory(opt)
+	end
+end
+
+------------------------------------------------------------------------
 -- events
 
 local CHAT_EVENTS = {
@@ -961,7 +1262,9 @@ events:SetScript("OnEvent", function(self, event, ...)
 		if db.shown == nil then db.shown = true end
 		if db.record == nil then db.record = true end
 		db.log = db.log or {}
+		InitSettings()
 		CreatePanel()
+		CreateOptionsPanel()
 		self:UnregisterEvent("ADDON_LOADED")
 	else
 		-- chat events: keep the raw server text while in the zone
@@ -1028,11 +1331,16 @@ SlashCmdList["WINTERGRASPASSIST"] = function(msg)
 	elseif msg == "clear" then
 		wipe(db.log)
 		Print("log cleared")
+	elseif msg == "config" or msg == "options" then
+		if optionsPanel and InterfaceOptionsFrame_OpenToCategory then
+			InterfaceOptionsFrame_OpenToCategory(optionsPanel)
+			InterfaceOptionsFrame_OpenToCategory(optionsPanel)
+		end
 	elseif msg == "test" then
 		testMode = not testMode
 		Print("GUNNER button test mode " .. (testMode and "ON (click does not yell)" or "OFF"))
 		UpdateGunner()
 	else
-		Print("/wga - show/hide | lock | scale <0.6-2.0> | reset | record | clear | test")
+		Print("/wga - show/hide | config | lock | scale <0.6-2.0> | reset | record | clear | test")
 	end
 end
