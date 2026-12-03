@@ -706,13 +706,30 @@ local function AppendPartyLines(lines, total, inWGCount, deadCount, offlineCount
 	end
 end
 
+local function RecordUnit(unit)
+	if not combatLogActive or not myFaction or not UnitExists(unit) or not UnitIsPlayer(unit) then return end
+	local guid = UnitGUID(unit)
+	if not guid then return end
+	local faction = UnitFactionGroup(unit)
+	if faction == enemyFaction then
+		seenHostile[guid] = GetTime()
+	elseif faction == myFaction then
+		seenFriendly[guid] = GetTime()
+	end
+end
+
 local function SetCombatLogActive(want)
 	if want == combatLogActive then return end
 	combatLogActive = want
 	if want then
+		if CombatLogClearEntries then CombatLogClearEntries() end
 		events:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+		events:RegisterEvent("PLAYER_TARGET_CHANGED")
+		events:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
 	else
 		events:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+		events:UnregisterEvent("PLAYER_TARGET_CHANGED")
+		events:UnregisterEvent("UPDATE_MOUSEOVER_UNIT")
 		wipe(seenHostile)
 		wipe(seenFriendly)
 	end
@@ -1222,6 +1239,10 @@ events:SetScript("OnEvent", function(self, event, ...)
 				seenFriendly[dstGUID] = GetTime()
 			end
 		end
+	elseif event == "PLAYER_TARGET_CHANGED" then
+		RecordUnit("target")
+	elseif event == "UPDATE_MOUSEOVER_UNIT" then
+		RecordUnit("mouseover")
 	elseif event == "CHAT_MSG_RAID_WARNING" then
 		local msg, author = ...
 		PushWarning(msg, author)
@@ -1255,6 +1276,7 @@ events:SetScript("OnEvent", function(self, event, ...)
 		UpdateGunner()
 	elseif event == "ZONE_CHANGED_NEW_AREA" or event == "PLAYER_ENTERING_WORLD" then
 		UpdateZone()
+		if inWG and CombatLogClearEntries then CombatLogClearEntries() end
 	elseif event == "ADDON_LOADED" then
 		if (...) ~= ADDON then return end
 		WintergraspAssistDB = WintergraspAssistDB or {}
