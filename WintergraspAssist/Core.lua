@@ -42,6 +42,8 @@ local PRE_RW_MAX = 5
 local INVITE_WARN_DELAY = 15
 local INVITE_DURATION = 20
 local META_INTERVAL = 60
+local DEFAULT_WIDTH, MIN_WIDTH, MAX_WIDTH = 200, 130, 450
+local DEFAULT_SCALE, MIN_SCALE, MAX_SCALE = 1.0, 0.6, 2.0
 
 local COLOR = { Alliance = "|cff4d9bff", Horde = "|cffff4040" }
 local ICON = {
@@ -769,8 +771,23 @@ local function Refresh()
 	end
 
 	panel.text:SetText(table.concat(lines, "\n"))
-	panel:SetHeight(panel.text:GetHeight() + 16)
+	panel:SetHeight(math.max(24, panel.text:GetHeight() + 16))
 	UpdateGunner()
+end
+
+local function ApplySize()
+	local w = db.width or DEFAULT_WIDTH
+	if w < MIN_WIDTH then w = MIN_WIDTH elseif w > MAX_WIDTH then w = MAX_WIDTH end
+	panel:SetWidth(w)
+	panel.text:SetWidth(w - 16)
+	gunner:SetWidth(w)
+	panel:SetHeight(math.max(24, panel.text:GetHeight() + 16))
+end
+
+local function ApplyScale()
+	local s = db.scale or DEFAULT_SCALE
+	if s < MIN_SCALE then s = MIN_SCALE elseif s > MAX_SCALE then s = MAX_SCALE end
+	panel:SetScale(s)
 end
 
 local function ApplyPosition()
@@ -785,7 +802,7 @@ end
 
 local function CreatePanel()
 	panel = CreateFrame("Frame", "WintergraspAssistFrame", UIParent)
-	panel:SetWidth(200)
+	panel:SetWidth(DEFAULT_WIDTH)
 	panel:SetHeight(40)
 	panel:SetFrameStrata("MEDIUM")
 	panel:SetClampedToScreen(true)
@@ -798,6 +815,9 @@ local function CreatePanel()
 	panel:SetBackdropColor(0, 0, 0, 0.75)
 	panel:EnableMouse(true)
 	panel:SetMovable(true)
+	panel:SetResizable(true)
+	panel:SetMinResize(MIN_WIDTH, 24)
+	panel:SetMaxResize(MAX_WIDTH, 600)
 	panel:RegisterForDrag("LeftButton")
 	panel:SetScript("OnDragStart", function(self)
 		if not db.locked then self:StartMoving() end
@@ -807,16 +827,53 @@ local function CreatePanel()
 		local point, _, relPoint, x, y = self:GetPoint()
 		db.pos = { point, relPoint, x, y }
 	end)
+	panel:SetScript("OnSizeChanged", function(self, w)
+		if self.text and w and w >= MIN_WIDTH then
+			self.text:SetWidth(w - 16)
+			if gunner then gunner:SetWidth(w) end
+			local h = math.max(24, self.text:GetHeight() + 16)
+			if math.abs(self:GetHeight() - h) > 0.5 then
+				self:SetHeight(h)
+			end
+		end
+	end)
 
 	local text = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	text:SetPoint("TOPLEFT", panel, "TOPLEFT", 8, -8)
-	text:SetWidth(184)
+	text:SetWidth(DEFAULT_WIDTH - 16)
 	text:SetJustifyH("LEFT")
 	text:SetJustifyV("TOP")
 	panel.text = text
 
+	local grip = CreateFrame("Button", nil, panel)
+	grip:SetWidth(14)
+	grip:SetHeight(14)
+	grip:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -2, 2)
+	grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+	grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+	grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+	grip:GetNormalTexture():SetAlpha(0.5)
+	grip:SetScript("OnMouseDown", function(self, button)
+		if button == "LeftButton" and not db.locked then
+			panel:StartSizing("RIGHT")
+		end
+	end)
+	grip:SetScript("OnMouseUp", function(self, button)
+		if button == "LeftButton" and not db.locked then
+			panel:StopMovingOrSizing()
+			local w = math.floor(panel:GetWidth() + 0.5)
+			if w < MIN_WIDTH then w = MIN_WIDTH elseif w > MAX_WIDTH then w = MAX_WIDTH end
+			db.width = w
+			ApplySize()
+			local point, _, relPoint, x, y = panel:GetPoint()
+			db.pos = { point, relPoint, x, y }
+		end
+	end)
+	if db.locked then grip:Hide() end
+	panel.grip = grip
+
 	gunner = CreateFrame("Button", "WintergraspAssistGunner", panel, "UIPanelButtonTemplate")
-	gunner:SetWidth(200)
+	gunner:SetWidth(DEFAULT_WIDTH)
 	gunner:SetHeight(34)
 	gunner:SetPoint("TOP", panel, "BOTTOM", 0, -2)
 	gunner:SetText("GUNNER")
@@ -832,6 +889,8 @@ local function CreatePanel()
 		end
 	end)
 
+	ApplyScale()
+	ApplySize()
 	ApplyPosition()
 	if db.shown then panel:Show() else panel:Hide() end
 end
@@ -936,10 +995,33 @@ SlashCmdList["WINTERGRASPASSIST"] = function(msg)
 		if db.shown then panel:Show() else panel:Hide() end
 	elseif msg == "lock" then
 		db.locked = not db.locked
+		if panel.grip then
+			if db.locked then panel.grip:Hide() else panel.grip:Show() end
+		end
 		Print(db.locked and "panel locked" or "panel unlocked")
+	elseif msg == "scale" or msg:sub(1, 6) == "scale " then
+		local arg = strtrim(msg:sub(6))
+		if arg == "" then
+			Print(format("scale: %.2f (use /wga scale %.1f-%.1f)", db.scale or DEFAULT_SCALE, MIN_SCALE, MAX_SCALE))
+		else
+			local s = tonumber(arg)
+			if not s then
+				Print(format("usage: /wga scale %.1f-%.1f", MIN_SCALE, MAX_SCALE))
+			else
+				if s < MIN_SCALE then s = MIN_SCALE elseif s > MAX_SCALE then s = MAX_SCALE end
+				db.scale = s
+				ApplyScale()
+				Print(format("scale set to %.2f", s))
+			end
+		end
 	elseif msg == "reset" then
 		db.pos = nil
+		db.width = nil
+		db.scale = nil
+		ApplyScale()
+		ApplySize()
 		ApplyPosition()
+		Print("panel position, width, and scale reset")
 	elseif msg == "record" then
 		db.record = not db.record
 		Print("recording " .. (db.record and "ON" or "OFF") .. " (" .. #db.log .. " entries)")
@@ -951,6 +1033,6 @@ SlashCmdList["WINTERGRASPASSIST"] = function(msg)
 		Print("GUNNER button test mode " .. (testMode and "ON (click does not yell)" or "OFF"))
 		UpdateGunner()
 	else
-		Print("/wga - show/hide | lock | reset | record | clear | test")
+		Print("/wga - show/hide | lock | scale <0.6-2.0> | reset | record | clear | test")
 	end
 end
